@@ -197,7 +197,11 @@ export function mergeHighlightRects(rects) {
   return merged;
 }
 
-export function createReceiverRuntime({ slots, canvas, overlay, setStatus }) {
+// Neighbour pages render once the phone has been quiet this long, so a
+// teacher stepping through words is not queued behind background renders.
+export const NEIGHBOR_PREFETCH_DELAY_MS = 600;
+
+export function createReceiverRuntime({ slots, canvas, overlay, setStatus, loadPdfJs }) {
   // Back-compat: single canvas/overlay from older harnesses.
   const pageSlots =
     slots ||
@@ -217,6 +221,7 @@ export function createReceiverRuntime({ slots, canvas, overlay, setStatus }) {
   const pageCache = new Map();
   const pageRenders = new Map();
   let prefetchGeneration = 0;
+  let prefetchTimer = null;
 
   function loadScript(src) {
     return new Promise((resolve, reject) => {
@@ -265,6 +270,10 @@ export function createReceiverRuntime({ slots, canvas, overlay, setStatus }) {
   }
 
   async function ensurePdfJs() {
+    if (loadPdfJs) {
+      pdfjsLib = pdfjsLib || (await loadPdfJs());
+      return pdfjsLib;
+    }
     if (pdfjsLib && workerReady()) return pdfjsLib;
     if (typeof window === 'undefined') {
       throw new Error('PDF.js requires a browser');
@@ -272,9 +281,9 @@ export function createReceiverRuntime({ slots, canvas, overlay, setStatus }) {
     // Cast receivers still ship an old Chromium. The worker calls
     // Array.prototype.at during startup, so polyfills must run first.
     const base = new URL('.', window.location.href);
-    const polyfillSrc = new URL('cast-polyfills.js?v=20261217c', base).href;
-    const pdfSrc = new URL('vendor/pdfjs/pdf.js?v=20261217c', base).href;
-    const workerSrc = new URL('vendor/pdfjs/pdf.worker.js?v=20261217c', base).href;
+    const polyfillSrc = new URL('cast-polyfills.js?v=20261225a', base).href;
+    const pdfSrc = new URL('vendor/pdfjs/pdf.js?v=20261225a', base).href;
+    const workerSrc = new URL('vendor/pdfjs/pdf.worker.js?v=20261225a', base).href;
     if (!window.__castPolyfills || typeof Array.prototype.at !== 'function') {
       window.__castPolyfills = false;
       await loadScript(polyfillSrc);
@@ -320,6 +329,8 @@ export function createReceiverRuntime({ slots, canvas, overlay, setStatus }) {
       currentBookId = null;
       currentDisplayKey = null;
       prefetchGeneration += 1;
+      clearTimeout(prefetchTimer);
+      prefetchTimer = null;
       pageCache.clear();
       pageRenders.clear();
       for (const slot of pageSlots) {
@@ -351,6 +362,10 @@ export function createReceiverRuntime({ slots, canvas, overlay, setStatus }) {
         },
         getPrefetchGeneration() {
           return prefetchGeneration;
+        },
+        setPrefetchTimer(timer) {
+          clearTimeout(prefetchTimer);
+          prefetchTimer = timer;
         },
         setSession(id, seq) {
           sessionId = id;
@@ -521,6 +536,28 @@ async function prefetchNeighborSpreads(s, metadata, displayPages) {
   }
 }
 
+function scheduleNeighborPrefetch(s, metadata, displayPages) {
+  const generation = s.bumpPrefetch();
+  s.setPrefetchTimer(
+    setTimeout(() => {
+      if (generation === s.getPrefetchGeneration()) {
+        prefetchNeighborSpreads(s, metadata, displayPages);
+      }
+    }, NEIGHBOR_PREFETCH_DELAY_MS),
+  );
+}
+
+function showOpeningPrompt(book) {
+  if (typeof document === 'undefined') return;
+  const prompt = document.getElementById('library-prompt');
+  if (!prompt) return;
+  prompt.hidden = false;
+  prompt.innerHTML = '<h1>Opening book…</h1><p></p>';
+  prompt.querySelector('p').textContent = book.title;
+  const spread = document.getElementById('spread');
+  if (spread) spread.hidden = true;
+}
+
 async function ensureBookLoaded(s, data, book) {
   let metadata = s.getMetadataCache().get(data.bookId);
   if (!metadata) {
@@ -567,6 +604,9 @@ export async function applyState(runtime, data) {
   const book = (s.getCatalogue().books || []).find((b) => b.id === data.bookId);
   if (!book) throw new Error('book missing from catalogue');
 
+  if (data.type === 'state' && s.getCurrentBookId() !== data.bookId) {
+    showOpeningPrompt(book);
+  }
   const metadata = await ensureBookLoaded(s, data, book);
   const displayPages = metadata
     ? displayPagesForBook(metadata, data.pageIndex)
@@ -578,7 +618,7 @@ export async function applyState(runtime, data) {
     for (const pageIndex of displayPages) {
       await ensureCachedPage(s, pageIndex, slotMaxW, slotMaxH);
     }
-    prefetchNeighborSpreads(s, metadata, displayPages);
+    scheduleNeighborPrefetch(s, metadata, displayPages);
     if (s.setStatus) {
       s.setStatus(`prefetched book=${data.bookId} pages=${displayKey}`);
     }
@@ -620,8 +660,8 @@ export async function applyState(runtime, data) {
     }
     s.setRenderTasks(await Promise.all(tasks));
     s.setDisplayKey(displayKey);
-    prefetchNeighborSpreads(s, metadata, displayPages);
   }
+  scheduleNeighborPrefetch(s, metadata, displayPages);
 
   if (typeof document !== 'undefined') {
     const prompt = document.getElementById('library-prompt');
